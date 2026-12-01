@@ -92,6 +92,18 @@ public sealed class PenaltyPressureGame : MonoBehaviour
     private Quaternion kickerStartRotation;
     private Coroutine kickMotion;
 
+    // Kick animations in the FBX, and how long after each clip starts the boot meets the ball (24 fps).
+    private static readonly (string clipName, float contactSeconds)[] KickTimings =
+    {
+        ("PenaltyKick", 40f / 24f),    // frame 41
+        ("SideFootKick", 55f / 24f),   // frame 156 of 101-190
+        ("ChipKick", 45f / 24f),       // frame 246 of 201-290
+    };
+    private readonly List<AnimationClip> kickClips = new List<AnimationClip>();
+    private readonly List<float> kickContactTimes = new List<float>();
+    private UnityEngine.Playables.PlayableGraph kickGraph;
+    private float currentKickContact = 40f / 24f;
+
     private string DifficultyName
     {
         get
@@ -359,6 +371,14 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         {
             kickerAnimator.runtimeAnimatorController = kickController;
             kickerAnimator.applyRootMotion = false;
+        }
+        LoadKickClips();
+        if (kickerAnimator != null && kickClips.Count > 0)
+        {
+            // play the clips directly, so the kick works even if the controller's clip link is broken
+            kickerAnimator.runtimeAnimatorController = null;
+            kickerAnimator.applyRootMotion = false;
+            kickerAnimator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
         }
 
         CreatePitchMarkings();
@@ -744,7 +764,7 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         CreatePrimitive(PrimitiveType.Cube, "Giant Stadium Scoreboard", null, new Vector3(0f, 17.3f, boardZ), Quaternion.identity, new Vector3(12f, 4.2f, 0.6f), panel, false);
         CreatePrimitive(PrimitiveType.Cube, "Scoreboard Top Trim", null, new Vector3(0f, 19.3f, boardZ + 0.38f), Quaternion.identity, new Vector3(12.05f, 0.12f, 0.12f), trim, false);
         GameObject labelObject = new GameObject("Scoreboard Live Text");
-        labelObject.transform.SetPositionAndRotation(new Vector3(0f, 17.3f, boardZ + 0.38f), Quaternion.identity);
+        labelObject.transform.SetPositionAndRotation(new Vector3(0f, 17.3f, boardZ + 0.38f), Quaternion.Euler(0f, 180f, 0f));   // readable from the goal
         stadiumBoardText = labelObject.AddComponent<TextMeshPro>();
         TMP_FontAsset font = LoadFont();
         if (font != null) stadiumBoardText.font = font;
@@ -767,7 +787,7 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         GameObject canvasObject = new GameObject("Penalty Pressure HUD", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler));
         canvasObject.transform.SetParent(gameCamera.transform, false);
         canvasObject.transform.localPosition = new Vector3(0f, -0.66f, 2.25f);
-        canvasObject.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
+        canvasObject.transform.localRotation = Quaternion.identity;   // facing the same way as the camera, so it reads correctly
         canvasObject.transform.localScale = Vector3.one * 0.0015f;
         Canvas canvas = canvasObject.GetComponent<Canvas>();
         canvas.renderMode = RenderMode.WorldSpace;
@@ -845,7 +865,6 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         ballBody.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
         ballBody.interpolation = RigidbodyInterpolation.Interpolate;
         ballBody.isKinematic = true;
-        ballBody.linearVelocity = Vector3.zero;
         Collider[] existing = ballTransform.GetComponentsInChildren<Collider>(true);
         foreach (Collider collider in existing) Destroy(collider);
         SphereCollider sphere = ballTransform.gameObject.AddComponent<SphereCollider>();
@@ -1052,6 +1071,15 @@ public sealed class PenaltyPressureGame : MonoBehaviour
     private void LaunchShot()
     {
         if (ballBody == null || ballTransform == null) return;
+        ResetBall();        // ball waits on the penalty spot
+        AnimateKicker();    // run-up starts now (also picks which kick)
+        StartCoroutine(FireBallAtContact(currentKickContact));
+    }
+
+    private IEnumerator FireBallAtContact(float delay)
+    {
+        yield return new WaitForSeconds(delay);
+        if (matchFinished || ballBody == null || ballTransform == null) yield break;
         int targetIndex = UnityEngine.Random.Range(0, shotTargets.Length);
         if (targetIndex == previousTarget) targetIndex = (targetIndex + UnityEngine.Random.Range(1, shotTargets.Length)) % shotTargets.Length;
         previousTarget = targetIndex;
@@ -1077,7 +1105,6 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         TrailRenderer trail = ballTransform.GetComponent<TrailRenderer>();
         if (trail != null) trail.enabled = true;
         if (effectsSource != null && kickClip != null) effectsSource.PlayOneShot(kickClip, 0.80f);
-        AnimateKicker();
         UpdateScoreboard("SHOT " + shotNumber + "  •  " + TargetLabel(target));
     }
 
@@ -1089,13 +1116,52 @@ public sealed class PenaltyPressureGame : MonoBehaviour
         return height + " " + side + style;
     }
 
+    private void LoadKickClips()
+    {
+        kickClips.Clear();
+        kickContactTimes.Clear();
+        AnimationClip[] clips = Resources.LoadAll<AnimationClip>("PenaltyPressure/Art/Penalty_Kick");
+        foreach (var timing in KickTimings)
+        {
+            AnimationClip best = null;
+            foreach (AnimationClip clip in clips)
+            {
+                if (clip == null || clip.name.StartsWith("__preview__")) continue;
+                if (clip.name.IndexOf(timing.clipName, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (clip.name.IndexOf("KickerRig2", StringComparison.OrdinalIgnoreCase) >= 0) continue;   // empty copy of the rig
+                if (best == null || clip.name.Length < best.name.Length) best = clip;   // "KickerRig|PenaltyKick" beats "...PenaltyKick.001"
+            }
+            if (best != null)
+            {
+                kickClips.Add(best);
+                kickContactTimes.Add(timing.contactSeconds);
+            }
+        }
+        if (kickClips.Count == 0) Debug.LogWarning("Penalty Pressure: no kick clips found in Resources/PenaltyPressure/Art/Penalty_Kick.");
+    }
+
+    private void OnDestroy()
+    {
+        if (kickGraph.IsValid()) kickGraph.Destroy();
+    }
+
     private void AnimateKicker()
     {
+        if (kickerAnimator != null && kickClips.Count > 0)
+        {
+            int pick = UnityEngine.Random.Range(0, kickClips.Count);
+            currentKickContact = kickContactTimes[pick];
+            if (kickGraph.IsValid()) kickGraph.Destroy();
+            UnityEngine.Playables.AnimationPlayableUtilities.PlayClip(kickerAnimator, kickClips[pick], out kickGraph);
+            return;
+        }
+        currentKickContact = 40f / 24f;
         if (kickerAnimator != null && kickerAnimator.runtimeAnimatorController != null)
         {
             kickerAnimator.SetTrigger("Kick");
             return;
         }
+        currentKickContact = 0.19f;   // simple lunge: foot reaches the ball halfway through
         if (kickerVisual != null)
         {
             if (kickMotion != null) StopCoroutine(kickMotion);
@@ -1177,8 +1243,11 @@ public sealed class PenaltyPressureGame : MonoBehaviour
     private void ResetBall()
     {
         if (ballBody == null || ballTransform == null) return;
-        ballBody.linearVelocity = Vector3.zero;
-        ballBody.angularVelocity = Vector3.zero;
+        if (!ballBody.isKinematic)
+        {
+            ballBody.linearVelocity = Vector3.zero;
+            ballBody.angularVelocity = Vector3.zero;
+        }
         ballBody.isKinematic = true;
         ballTransform.position = new Vector3(0f, 0.11f, -11f);
         ballTransform.rotation = Quaternion.Euler(UnityEngine.Random.Range(0f, 360f), UnityEngine.Random.Range(0f, 360f), 0f);
